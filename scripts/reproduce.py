@@ -108,6 +108,14 @@ def plan(a):
         raise ValueError("batch size must divide evenly across policy GPUs")
     if min(a.gpus,a.tp,a.samples,a.epochs,a.batch_size,a.max_turns,a.max_generate_tokens,a.max_input_tokens,a.max_prompt_tokens)<1 or a.tp>a.gpus or a.samples<2 or not 0<=a.lam<=1 or not 0<=a.clip<1:
         raise ValueError("invalid run settings; GRPO requires at least 2 samples per prompt")
+    hindsight=a.condition in ("hindsight","hindsight-rlsd")
+    critic=a.critic_model.resolve(strict=True) if a.critic_model else None
+    if hindsight and (critic is None or not (critic/"config.json").is_file() or a.max_turns<2):
+        raise ValueError("hindsight requires an explicit local critic model and at least two turns")
+    if critic is not None and any(c in str(critic) for c in "\n\r,[]={}"):
+        raise ValueError("critic path incompatible with Hydra overrides")
+    if min(a.critic_max_input,a.critic_max_output)<1:
+        raise ValueError("invalid critic token budget")
     out=a.output.resolve()/a.condition
     executable=endless/"train/main_endless.py"
     config=sky/"skyrl-train/skyrl_train/config"
@@ -117,7 +125,11 @@ def plan(a):
         "trainer.algorithm.advantage_estimator=grpo",
         f"trainer.seed={a.seed}",
         "trainer.algorithm.use_kl_loss=false",
-        f"trainer.terminal_rlsd.enabled={'true' if a.condition!='baseline' else 'false'}",
+        f"trainer.terminal_rlsd.enabled={'true' if a.condition not in ('baseline','hindsight') else 'false'}",
+        f"trainer.terminal_rlsd.hindsight_enabled={'true' if hindsight else 'false'}",
+        f"trainer.terminal_rlsd.critic_model={critic if critic else 'null'}",
+        f"trainer.terminal_rlsd.critic_max_input={a.critic_max_input}",
+        f"trainer.terminal_rlsd.critic_max_output={a.critic_max_output}",
         f"trainer.terminal_rlsd.context={a.teacher_context}",
         f"trainer.terminal_rlsd.mode={'centered' if a.condition=='rlsd-centered' else 'legacy'}",
         f"trainer.terminal_rlsd.lambda={a.lam}",
@@ -157,9 +169,12 @@ def main():
     s=sp.add_parser("run")
     for k in ("skyrl","endless","model","dataset","task-root","output"):
         s.add_argument("--"+k,type=Path,required=True)
-    s.add_argument("--condition",choices=["baseline","rlsd","rlsd-centered"],required=True)
+    s.add_argument("--condition",choices=["baseline","rlsd","rlsd-centered","hindsight","hindsight-rlsd"],required=True)
     for key,v in dict(gpus=1,tp=1,samples=4,epochs=1,batch_size=4,max_turns=4,max_generate_tokens=1024,max_input_tokens=4096,max_prompt_tokens=1024).items():
         s.add_argument("--"+key.replace("_","-"),type=int,default=v)
+    s.add_argument("--critic-model",type=Path,help="approved frozen local safetensors checkpoint, on CPU")
+    s.add_argument("--critic-max-input",type=int,default=4096)
+    s.add_argument("--critic-max-output",type=int,default=768)
     s.add_argument("--teacher-context",choices=["matched","appended"],default="matched")
     s.add_argument("--seed",type=int,default=11)
     s.add_argument("--lam",type=float,default=.5);s.add_argument("--clip",type=float,default=.2)

@@ -7,6 +7,10 @@ trainer:
     enabled: false
     mode: legacy
     context: matched
+    hindsight_enabled: false
+    critic_model: null
+    critic_max_input: 4096
+    critic_max_output: 768
     lambda: 0.5
     reweight_clip_range: 0.2
     oracle_required: true

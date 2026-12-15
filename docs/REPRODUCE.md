@@ -14,7 +14,7 @@
 | 文件 | 用途 |
 |---|---|
 | `upstreams.lock` | 三个上游的 Git commit；不允许换成 latest/main |
-| `patches/skyrl_fc591709_terminal_rlsd.patch` | SkyRL 六文件接线：配置、训练数据、batch、teacher 构造及 worker |
+| `patches/skyrl_fc591709_terminal_rlsd.patch` | SkyRL 接线：配置、训练数据、batch、teacher 构造及 worker |
 | `src/terminal_rlsd/alignment.py` | 教师前缀和原 student token 后缀 |
 | `src/terminal_rlsd/advantages.py` | 论文公式的动作掩码实现与诊断 |
 | `scripts/reproduce.py` | 可移植的补丁准备、训练数据预检、baseline/RLSD 启动参数生成 |
@@ -54,3 +54,5 @@ python scripts/reproduce.py run "${args[@]}" --condition rlsd-centered
 ## 5. 对照解释
 
 默认 `--teacher-context matched`，参考信息写入原 user 消息，不加对话轮次；历史方案 `appended` 另报。GRPO、原式与 Centered 的训练配置应锁在同一模型、数据、预算与种子。实际成功率仍须独立测量。
+
+逐轮 Hindsight 和联合版另见 [Hindsight 联合复现手册](HINDSIGHT_RLSD.md)，它们需要明确提供本地冻结 critic。

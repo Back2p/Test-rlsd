@@ -1,14 +1,18 @@
 diff --git a/skyrl-train/skyrl_train/config/ppo_base_config.yaml b/skyrl-train/skyrl_train/config/ppo_base_config.yaml
-index 949d61f1..19277536 100644
+index 949d61f1..61bda39e 100644
 --- a/skyrl-train/skyrl_train/config/ppo_base_config.yaml
 +++ b/skyrl-train/skyrl_train/config/ppo_base_config.yaml
-@@ -105,0 +106,10 @@ trainer:
+@@ -105,0 +106,14 @@ trainer:
 +  # Project patch hook. Disabled by default; the Endless overlay must select
 +  # GRPO explicitly before enabling Terminal-RLSD on the server.
 +  terminal_rlsd:
 +    enabled: false
 +    mode: legacy
 +    context: matched
++    hindsight_enabled: false
++    critic_model: null
++    critic_max_input: 4096
++    critic_max_output: 768
 +    lambda: 0.5
 +    reweight_clip_range: 0.2
 +    oracle_required: true
@@ -30,8 +34,33 @@ index ca44767e..ccdc6dd2 100644
 +            self.teacher_sequences = self.teacher_sequences.pin_memory()
 +        if self.teacher_attention_mask is not None:
 +            self.teacher_attention_mask = self.teacher_attention_mask.pin_memory()
+diff --git a/skyrl-train/skyrl_train/generators/base.py b/skyrl-train/skyrl_train/generators/base.py
+index 4d000f36..4a402ea2 100644
+--- a/skyrl-train/skyrl_train/generators/base.py
++++ b/skyrl-train/skyrl_train/generators/base.py
+@@ -1 +1 @@
+-from typing import List, Dict, Any, TypedDict, Optional, Union
++from typing import NotRequired, List, Dict, Any, TypedDict, Optional, Union
+@@ -13,0 +14 @@ class GeneratorOutput(TypedDict):
++    terminal_turn_counts: NotRequired[List[int]]
+diff --git a/skyrl-train/skyrl_train/generators/skyrl_gym_generator.py b/skyrl-train/skyrl_train/generators/skyrl_gym_generator.py
+index d337793e..895b64c4 100644
+--- a/skyrl-train/skyrl_train/generators/skyrl_gym_generator.py
++++ b/skyrl-train/skyrl_train/generators/skyrl_gym_generator.py
+@@ -60 +60 @@ class SkyRLGymGenerator(GeneratorInterface):
+-    ) -> Tuple[List[int], float, str, List[int], List[int]]:
++    ) -> Tuple[List[int], float, str, List[int], List[int], int]:
+@@ -100,0 +101 @@ class SkyRLGymGenerator(GeneratorInterface):
++        terminal_turn_count = 0
+@@ -118,0 +120 @@ class SkyRLGymGenerator(GeneratorInterface):
++            terminal_turn_count += 1
+@@ -172 +174 @@ class SkyRLGymGenerator(GeneratorInterface):
+-        return response_ids, reward, stop_reason, loss_mask, prompt_ids
++        return response_ids, reward, stop_reason, loss_mask, prompt_ids, terminal_turn_count
+@@ -304,0 +307 @@ class SkyRLGymGenerator(GeneratorInterface):
++            "terminal_turn_counts": [output[5] for output in all_outputs],
 diff --git a/skyrl-train/skyrl_train/trainer.py b/skyrl-train/skyrl_train/trainer.py
-index 635835f5..5a2d633b 100644
+index 635835f5..6109ba3d 100644
 --- a/skyrl-train/skyrl_train/trainer.py
 +++ b/skyrl-train/skyrl_train/trainer.py
 @@ -243,0 +244,24 @@ class RayPPOTrainer:
@@ -59,7 +88,32 @@ index 635835f5..5a2d633b 100644
 +                                f"Terminal-RLSD requires oracle_guideline for every sample; "
 +                                f"missing {missing_oracle}/{len(oracle_guidelines)}"
 +                            )
-@@ -262 +286,6 @@ class RayPPOTrainer:
+@@ -252,0 +277,24 @@ class RayPPOTrainer:
++                    hindsight_weights = None
++                    if terminal_rlsd_cfg.get("hindsight_enabled", False):
++                        from terminal_rlsd.hindsight import FrozenLocalCritic, hindsight_multipliers
++
++                        if (self.cfg.trainer.algorithm.advantage_estimator != "grpo"
++                            or self.cfg.generator.batched
++                            or not self.cfg.generator.use_conversation_multi_turn):
++                            raise ValueError("hindsight requires non-batched multi-turn GRPO")
++                        with Timer("hindsight_credit", self.all_timings):
++                            if not hasattr(self, "_terminal_hindsight_critic"):
++                                self._terminal_hindsight_critic = FrozenLocalCritic(
++                                    terminal_rlsd_cfg.critic_model,
++                                    int(terminal_rlsd_cfg.critic_max_input),
++                                    int(terminal_rlsd_cfg.critic_max_output),
++                                )
++                            hindsight_weights, credit_stats = hindsight_multipliers(
++                                generator_output, uids, self.tokenizer, self._terminal_hindsight_critic
++                            )
++                            if credit_stats["valid_trajectory_fraction"] == 0.0:
++                                raise ValueError("hindsight received no valid scores; stopping before optimizer update")
++                            self.all_metrics.update({
++                                f"hindsight/{key}": value for key, value in credit_stats.items()
++                            })
++
+@@ -262 +310,6 @@ class RayPPOTrainer:
 -                        training_input: TrainingInputBatch = self.convert_to_training_input(generator_output, uids)
 +                        training_input: TrainingInputBatch = self.convert_to_training_input(
 +                            generator_output,
@@ -67,7 +121,15 @@ index 635835f5..5a2d633b 100644
 +                            teacher_prompts=teacher_prompts,
 +                            oracle_guidelines=oracle_guidelines,
 +                        )
-@@ -608 +637,7 @@ class RayPPOTrainer:
+@@ -284,0 +338,7 @@ class RayPPOTrainer:
++                        if hindsight_weights is not None:
++                            from terminal_rlsd.hindsight import apply_turn_credit
++
++                            training_input["advantages"] = apply_turn_credit(
++                                training_input["advantages"], training_input["loss_mask"], hindsight_weights
++                            )
++
+@@ -608 +668,7 @@ class RayPPOTrainer:
 -    def convert_to_training_input(self, generator_output: GeneratorOutput, uids: List[str]) -> TrainingInputBatch:
 +    def convert_to_training_input(
 +        self,
@@ -76,7 +138,7 @@ index 635835f5..5a2d633b 100644
 +        teacher_prompts=None,
 +        oracle_guidelines=None,
 +    ) -> TrainingInputBatch:
-@@ -628,9 +663,22 @@ class RayPPOTrainer:
+@@ -628,9 +694,22 @@ class RayPPOTrainer:
 -        training_input = TrainingInputBatch(
 -            {
 -                "sequences": sequences_tensor,  # Full trajectories (padded and concatenated prompts and responses)
@@ -108,14 +170,14 @@ index 635835f5..5a2d633b 100644
 +            training_input_data["teacher_sequences"] = teacher_batch.input_ids
 +            training_input_data["teacher_attention_mask"] = teacher_batch.attention_mask
 +        training_input = TrainingInputBatch(training_input_data)
-@@ -644,0 +693,6 @@ class RayPPOTrainer:
+@@ -644,0 +724,6 @@ class RayPPOTrainer:
 +        if oracle_guidelines is not None:
 +            missing_oracle = sum(
 +                not isinstance(guideline, str) or not guideline.strip()
 +                for guideline in oracle_guidelines
 +            )
 +            training_input.metadata["terminal_rlsd_missing_oracle_ratio"] = missing_oracle / len(oracle_guidelines)
-@@ -660 +714,5 @@ class RayPPOTrainer:
+@@ -660 +745,5 @@ class RayPPOTrainer:
 -        generator_output: GeneratorOutput = await self.generator.generate(input_batch)
 +        from terminal_rlsd.alignment import split_oracle_sidecar
 +
