@@ -1,0 +1,188 @@
+diff --git a/skyrl-train/skyrl_train/config/ppo_base_config.yaml b/skyrl-train/skyrl_train/config/ppo_base_config.yaml
+index 949d61f1..19277536 100644
+--- a/skyrl-train/skyrl_train/config/ppo_base_config.yaml
++++ b/skyrl-train/skyrl_train/config/ppo_base_config.yaml
+@@ -105,0 +106,10 @@ trainer:
++  # Project patch hook. Disabled by default; the Endless overlay must select
++  # GRPO explicitly before enabling Terminal-RLSD on the server.
++  terminal_rlsd:
++    enabled: false
++    mode: legacy
++    context: matched
++    lambda: 0.5
++    reweight_clip_range: 0.2
++    oracle_required: true
++
+diff --git a/skyrl-train/skyrl_train/dataset/replay_buffer.py b/skyrl-train/skyrl_train/dataset/replay_buffer.py
+index ca44767e..ccdc6dd2 100644
+--- a/skyrl-train/skyrl_train/dataset/replay_buffer.py
++++ b/skyrl-train/skyrl_train/dataset/replay_buffer.py
+@@ -71,0 +72,2 @@ class Experience:
++    teacher_sequences: Optional[Integer[torch.LongTensor, "batch teacher_seq_len"]] = None
++    teacher_attention_mask: Optional[Integer[torch.LongTensor, "batch teacher_seq_len"]] = None
+@@ -90,0 +93,4 @@ class Experience:
++        if self.teacher_sequences is not None:
++            self.teacher_sequences = to(self.teacher_sequences, device)
++        if self.teacher_attention_mask is not None:
++            self.teacher_attention_mask = to(self.teacher_attention_mask, device)
+@@ -108,0 +115,4 @@ class Experience:
++        if self.teacher_sequences is not None:
++            self.teacher_sequences = self.teacher_sequences.pin_memory()
++        if self.teacher_attention_mask is not None:
++            self.teacher_attention_mask = self.teacher_attention_mask.pin_memory()
+diff --git a/skyrl-train/skyrl_train/trainer.py b/skyrl-train/skyrl_train/trainer.py
+index 635835f5..5a2d633b 100644
+--- a/skyrl-train/skyrl_train/trainer.py
++++ b/skyrl-train/skyrl_train/trainer.py
+@@ -243,0 +244,24 @@ class RayPPOTrainer:
++                    terminal_rlsd_cfg = self.cfg.trainer.get("terminal_rlsd", {})
++                    terminal_rlsd_enabled = bool(terminal_rlsd_cfg.get("enabled", False))
++                    teacher_prompts = generator_input["prompts"] if terminal_rlsd_enabled else None
++                    oracle_guidelines = None
++                    if terminal_rlsd_enabled:
++                        from terminal_rlsd.alignment import split_oracle_sidecar
++
++                        _, oracle_guidelines = split_oracle_sidecar(generator_input["env_extras"])
++                        if len(oracle_guidelines) != len(teacher_prompts):
++                            raise ValueError("oracle guidance count does not match rollout batch")
++                        missing_oracle = sum(
++                            not isinstance(guideline, str) or not guideline.strip()
++                            for guideline in oracle_guidelines
++                        )
++                        if missing_oracle:
++                            if not bool(terminal_rlsd_cfg.get("oracle_required", True)):
++                                raise ValueError(
++                                    "Terminal-RLSD partial-oracle skipping is not implemented; "
++                                    "provide a guideline for every sample"
++                                )
++                            raise ValueError(
++                                f"Terminal-RLSD requires oracle_guideline for every sample; "
++                                f"missing {missing_oracle}/{len(oracle_guidelines)}"
++                            )
+@@ -262 +286,6 @@ class RayPPOTrainer:
+-                        training_input: TrainingInputBatch = self.convert_to_training_input(generator_output, uids)
++                        training_input: TrainingInputBatch = self.convert_to_training_input(
++                            generator_output,
++                            uids,
++                            teacher_prompts=teacher_prompts,
++                            oracle_guidelines=oracle_guidelines,
++                        )
+@@ -608 +637,7 @@ class RayPPOTrainer:
+-    def convert_to_training_input(self, generator_output: GeneratorOutput, uids: List[str]) -> TrainingInputBatch:
++    def convert_to_training_input(
++        self,
++        generator_output: GeneratorOutput,
++        uids: List[str],
++        teacher_prompts=None,
++        oracle_guidelines=None,
++    ) -> TrainingInputBatch:
+@@ -628,9 +663,22 @@ class RayPPOTrainer:
+-        training_input = TrainingInputBatch(
+-            {
+-                "sequences": sequences_tensor,  # Full trajectories (padded and concatenated prompts and responses)
+-                "attention_mask": attention_masks_tensor,
+-                "response_mask": response_masks_tensor,
+-                "custom_rewards": custom_rewards_tensor,
+-                "loss_mask": loss_masks_tensor,
+-            },
+-        )
++        training_input_data = {
++            "sequences": sequences_tensor,  # Full trajectories (padded and concatenated prompts and responses)
++            "attention_mask": attention_masks_tensor,
++            "response_mask": response_masks_tensor,
++            "custom_rewards": custom_rewards_tensor,
++            "loss_mask": loss_masks_tensor,
++        }
++        if teacher_prompts is not None or oracle_guidelines is not None:
++            if teacher_prompts is None or oracle_guidelines is None:
++                raise ValueError("teacher_prompts and oracle_guidelines must be provided together")
++            from terminal_rlsd.alignment import build_teacher_batch
++
++            teacher_batch = build_teacher_batch(
++                self.tokenizer,
++                teacher_prompts,
++                response_ids,
++                oracle_guidelines,
++                anchor_prompt_ids=prompt_ids if self.cfg.trainer.terminal_rlsd.context == "matched" else None,
++            )
++            training_input_data["teacher_sequences"] = teacher_batch.input_ids
++            training_input_data["teacher_attention_mask"] = teacher_batch.attention_mask
++        training_input = TrainingInputBatch(training_input_data)
+@@ -644,0 +693,6 @@ class RayPPOTrainer:
++        if oracle_guidelines is not None:
++            missing_oracle = sum(
++                not isinstance(guideline, str) or not guideline.strip()
++                for guideline in oracle_guidelines
++            )
++            training_input.metadata["terminal_rlsd_missing_oracle_ratio"] = missing_oracle / len(oracle_guidelines)
+@@ -660 +714,5 @@ class RayPPOTrainer:
+-        generator_output: GeneratorOutput = await self.generator.generate(input_batch)
++        from terminal_rlsd.alignment import split_oracle_sidecar
++
++        public_input = dict(input_batch)
++        public_input["env_extras"], _ = split_oracle_sidecar(input_batch["env_extras"])
++        generator_output: GeneratorOutput = await self.generator.generate(public_input)
+diff --git a/skyrl-train/skyrl_train/training_batch.py b/skyrl-train/skyrl_train/training_batch.py
+index 64c25d65..f16169ae 100644
+--- a/skyrl-train/skyrl_train/training_batch.py
++++ b/skyrl-train/skyrl_train/training_batch.py
+@@ -335,0 +336,2 @@ class TrainingInput(TypedDict, total=False):
++    teacher_sequences: Integer[torch.Tensor, "batch_size teacher_seq_len"]
++    teacher_attention_mask: Integer[torch.Tensor, "batch_size teacher_seq_len"]
+diff --git a/skyrl-train/skyrl_train/workers/worker.py b/skyrl-train/skyrl_train/workers/worker.py
+index 84d13206..179f7c44 100644
+--- a/skyrl-train/skyrl_train/workers/worker.py
++++ b/skyrl-train/skyrl_train/workers/worker.py
+@@ -4,0 +5 @@ import socket
++import time
+@@ -770,0 +772,5 @@ class PolicyWorkerBase(Worker):
++        terminal_rlsd_cfg = self.cfg.trainer.get("terminal_rlsd", {})
++        terminal_rlsd_enabled = bool(terminal_rlsd_cfg.get("enabled", False))
++        advantages_for_pg = advantages
++        terminal_rlsd_metrics = {}
++        teacher_forward_time = 0.0
+@@ -782,0 +789,26 @@ class PolicyWorkerBase(Worker):
++            if terminal_rlsd_enabled:
++                if experience.teacher_sequences is None or experience.teacher_attention_mask is None:
++                    raise ValueError("Terminal-RLSD enabled but teacher input tensors are missing")
++                if loss_mask is None:
++                    raise ValueError("Terminal-RLSD requires SkyRL loss_mask")
++                teacher_start = time.perf_counter()
++                with torch.no_grad():
++                    teacher_log_probs = self.model(
++                        experience.teacher_sequences,
++                        num_actions,
++                        attention_mask=experience.teacher_attention_mask,
++                        temperature=self.cfg.generator.sampling_params.temperature,
++                        return_output=False,
++                    )
++                teacher_forward_time = time.perf_counter() - teacher_start
++                from terminal_rlsd.advantages import build_terminal_rlsd_advantages
++
++                advantages_for_pg, terminal_rlsd_metrics = build_terminal_rlsd_advantages(
++                    teacher_log_probs=teacher_log_probs,
++                    student_log_probs=action_log_probs,
++                    advantages=advantages,
++                    loss_mask=loss_mask,
++                    lam=float(terminal_rlsd_cfg.get("lambda", 0.5)),
++                    clip_range=float(terminal_rlsd_cfg.get("reweight_clip_range", 0.2)),
++                    mode=str(terminal_rlsd_cfg.get("mode", "legacy")),
++                )
+@@ -788 +820 @@ class PolicyWorkerBase(Worker):
+-                advantages,
++                advantages_for_pg,
+@@ -833,0 +866,7 @@ class PolicyWorkerBase(Worker):
++        if terminal_rlsd_enabled:
++            for key, value in terminal_rlsd_metrics.items():
++                status[f"terminal_rlsd/{key}"] = value
++            status["terminal_rlsd/missing_oracle_ratio"] = float(
++                (experience.metadata or {}).get("terminal_rlsd_missing_oracle_ratio", 0.0)
++            )
++            status["terminal_rlsd/teacher_forward_time"] = teacher_forward_time
+diff --git a/skyrl-train/skyrl_train/workers/worker_utils.py b/skyrl-train/skyrl_train/workers/worker_utils.py
+index 84fc03d0..cc16d42c 100644
+--- a/skyrl-train/skyrl_train/workers/worker_utils.py
++++ b/skyrl-train/skyrl_train/workers/worker_utils.py
+@@ -68,0 +69,2 @@ class BatchIterator:
++            teacher_sequences=batch.get("teacher_sequences"),
++            teacher_attention_mask=batch.get("teacher_attention_mask"),

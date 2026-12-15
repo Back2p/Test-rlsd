@@ -1,0 +1,14 @@
+# Project-owned experiment overlay. Apply these values as Hydra overrides to
+# Endless's train/confs/base.yaml after the pinned SkyRL patch is installed.
+trainer:
+  algorithm:
+    advantage_estimator: grpo
+  terminal_rlsd:
+    enabled: false
+    mode: legacy
+    context: matched
+    lambda: 0.5
+    reweight_clip_range: 0.2
+    oracle_required: true
+generator:
+  n_samples_per_prompt: 2

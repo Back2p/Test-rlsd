@@ -1,0 +1,11 @@
+__pycache__/
+.pytest_cache/
+.venv/
+.env
+*.parquet
+*.safetensors
+*.sif
+*.log
+checkpoints/
+exports/
+runs/

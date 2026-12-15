@@ -1,0 +1,1 @@
+{"task_id":"csv-01","state_id":"step-1","oracle_context_tokens":90,"placebo_context_tokens":90,"target_ids":{"preferred":[23,24],"alternative":[45]},"student":{"preferred":[-2.3,-2.1],"alternative":[-2.1]},"oracle":{"preferred":[-1.8,-1.6],"alternative":[-2.2]},"placebo":{"preferred":[-2.3,-2.1],"alternative":[-2.1]}}

@@ -1,0 +1,7 @@
+# Exact source pins used by the compatibility gate and the server bootstrap.
+endless_repo=https://github.com/kanishkg/endless-terminals.git
+endless_commit=99f4c74b75faacf21e53d3dc01df170902e924cb
+skyrl_repo=https://github.com/NovaSky-AI/SkyRL.git
+skyrl_commit=fc591709e31e215c0147db748cb03208bb1c9e8b
+rlsd_repo=https://github.com/iie-ycx/RLSD.git
+rlsd_commit=aca313b978de4fb3a509ddf1831bf61fe597a2eb
