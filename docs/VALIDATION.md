@@ -6,3 +6,9 @@
 - 未在本包启动 Ray/GPU 训练，不包含真实数值收益或留出评测。运行环境仍需独立验收。
 
 新增联合版：21 项 CPU 测试通过，覆盖 prompt 组内归一化、逐轨迹回退及两级优势组合；五臂 Hydra 合成与固定 SkyRL 校验通过。未实跑 critic 权重或开启 GPU 训练。
+
+本实验版：34 项 CPU 测试、8 组计划配置校验、固定 SkyRL CPU 集成验证；GPU 训练仍未执行。详见 [实验版验证](NEXT_RUN.md)。
+
+## 教师数据边界回归
+
+在已贴补丁的 SkyRL 上运行 `PYTHONPATH="$PWD/src:$SKYRL/skyrl-train:$SKYRL/skyrl-gym" python checks/check_teacher_boundary.py`。检查调用实际生成入口，但用测试替身接收请求。顶层和嵌套的约定教师字段均不进入学生采样；冲突在采样前拒绝；原输入不变。这里只覆盖约定字段，不保证任意数据集不泄漏。启动器当前不自动核验留出任务族，正式比较前须另行冻结和核对。

@@ -8,10 +8,12 @@ trainer:
     mode: legacy
     context: matched
     hindsight_enabled: false
+    hindsight_sign_aware: false
     critic_model: null
     critic_max_input: 4096
     critic_max_output: 768
     lambda: 0.5
+    lambda_decay_steps: 0
     reweight_clip_range: 0.2
     oracle_required: true
 generator:

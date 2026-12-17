@@ -125,7 +125,22 @@ def hindsight_multipliers(output, uids, tokenizer, critic):
                      "modified_token_count": int((weights != 1).sum())}
 
 
-def apply_turn_credit(advantages, loss_mask, multipliers):
+def apply_turn_credit(advantages, loss_mask, multipliers, *, sign_aware=False):
+    """Use the same group z-scores for both arms. Only the signed arm reflects
+    the multiplier around one on negative-advantage actions, so that better
+    credit always increases (or preserves) the action advantage.
+    """
     if not (advantages.shape == loss_mask.shape == multipliers.shape):
         raise ValueError("hindsight weights and GRPO batch differ")
-    return torch.where(loss_mask.bool(), advantages * multipliers.to(advantages), advantages)
+    if not sign_aware:
+        return torch.where(loss_mask.bool(), advantages * multipliers.to(advantages), advantages)
+    if not torch.all((loss_mask == 0) | (loss_mask == 1)):
+        raise ValueError("expected binary actor loss mask")
+    active = loss_mask.bool()
+    weights = multipliers.detach().to(device=advantages.device)
+    weights = torch.where(active, weights, 1.)
+    if not torch.all((weights >= .5) & (weights <= 1.5)):
+        raise ValueError("signed hindsight requires bounded action weights in [0.5, 1.5]")
+    # w = 1 + 0.5*z. For A < 0, A*(2-w) = A + 0.5*abs(A)*z.
+    signed_weights = torch.where(advantages < 0, 2. - weights, weights)
+    return torch.where(active, advantages * signed_weights.to(advantages), advantages)

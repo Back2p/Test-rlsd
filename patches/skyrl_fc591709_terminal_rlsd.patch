@@ -1,8 +1,8 @@
 diff --git a/skyrl-train/skyrl_train/config/ppo_base_config.yaml b/skyrl-train/skyrl_train/config/ppo_base_config.yaml
-index 949d61f1..61bda39e 100644
+index 949d61f1..2b31bc23 100644
 --- a/skyrl-train/skyrl_train/config/ppo_base_config.yaml
 +++ b/skyrl-train/skyrl_train/config/ppo_base_config.yaml
-@@ -105,0 +106,14 @@ trainer:
+@@ -105,0 +106,16 @@ trainer:
 +  # Project patch hook. Disabled by default; the Endless overlay must select
 +  # GRPO explicitly before enabling Terminal-RLSD on the server.
 +  terminal_rlsd:
@@ -10,10 +10,12 @@ index 949d61f1..61bda39e 100644
 +    mode: legacy
 +    context: matched
 +    hindsight_enabled: false
++    hindsight_sign_aware: false
 +    critic_model: null
 +    critic_max_input: 4096
 +    critic_max_output: 768
 +    lambda: 0.5
++    lambda_decay_steps: 0
 +    reweight_clip_range: 0.2
 +    oracle_required: true
 +
@@ -60,12 +62,16 @@ index d337793e..895b64c4 100644
 @@ -304,0 +307 @@ class SkyRLGymGenerator(GeneratorInterface):
 +            "terminal_turn_counts": [output[5] for output in all_outputs],
 diff --git a/skyrl-train/skyrl_train/trainer.py b/skyrl-train/skyrl_train/trainer.py
-index 635835f5..6109ba3d 100644
+index 635835f5..b0a973b5 100644
 --- a/skyrl-train/skyrl_train/trainer.py
 +++ b/skyrl-train/skyrl_train/trainer.py
-@@ -243,0 +244,24 @@ class RayPPOTrainer:
+@@ -243,0 +244,28 @@ class RayPPOTrainer:
 +                    terminal_rlsd_cfg = self.cfg.trainer.get("terminal_rlsd", {})
-+                    terminal_rlsd_enabled = bool(terminal_rlsd_cfg.get("enabled", False))
++                    from terminal_rlsd.schedule import effective_lambda
++
++                    terminal_rlsd_enabled = effective_lambda(
++                        terminal_rlsd_cfg, self.global_step, self.cfg.trainer.algorithm.advantage_estimator
++                    ) > 0
 +                    teacher_prompts = generator_input["prompts"] if terminal_rlsd_enabled else None
 +                    oracle_guidelines = None
 +                    if terminal_rlsd_enabled:
@@ -88,7 +94,7 @@ index 635835f5..6109ba3d 100644
 +                                f"Terminal-RLSD requires oracle_guideline for every sample; "
 +                                f"missing {missing_oracle}/{len(oracle_guidelines)}"
 +                            )
-@@ -252,0 +277,24 @@ class RayPPOTrainer:
+@@ -252,0 +281,24 @@ class RayPPOTrainer:
 +                    hindsight_weights = None
 +                    if terminal_rlsd_cfg.get("hindsight_enabled", False):
 +                        from terminal_rlsd.hindsight import FrozenLocalCritic, hindsight_multipliers
@@ -113,7 +119,7 @@ index 635835f5..6109ba3d 100644
 +                                f"hindsight/{key}": value for key, value in credit_stats.items()
 +                            })
 +
-@@ -262 +310,6 @@ class RayPPOTrainer:
+@@ -262 +314,6 @@ class RayPPOTrainer:
 -                        training_input: TrainingInputBatch = self.convert_to_training_input(generator_output, uids)
 +                        training_input: TrainingInputBatch = self.convert_to_training_input(
 +                            generator_output,
@@ -121,15 +127,16 @@ index 635835f5..6109ba3d 100644
 +                            teacher_prompts=teacher_prompts,
 +                            oracle_guidelines=oracle_guidelines,
 +                        )
-@@ -284,0 +338,7 @@ class RayPPOTrainer:
+@@ -284,0 +342,8 @@ class RayPPOTrainer:
 +                        if hindsight_weights is not None:
 +                            from terminal_rlsd.hindsight import apply_turn_credit
 +
 +                            training_input["advantages"] = apply_turn_credit(
-+                                training_input["advantages"], training_input["loss_mask"], hindsight_weights
++                                training_input["advantages"], training_input["loss_mask"], hindsight_weights,
++                                sign_aware=terminal_rlsd_cfg.get("hindsight_sign_aware", False),
 +                            )
 +
-@@ -608 +668,7 @@ class RayPPOTrainer:
+@@ -608 +673,7 @@ class RayPPOTrainer:
 -    def convert_to_training_input(self, generator_output: GeneratorOutput, uids: List[str]) -> TrainingInputBatch:
 +    def convert_to_training_input(
 +        self,
@@ -138,7 +145,7 @@ index 635835f5..6109ba3d 100644
 +        teacher_prompts=None,
 +        oracle_guidelines=None,
 +    ) -> TrainingInputBatch:
-@@ -628,9 +694,22 @@ class RayPPOTrainer:
+@@ -628,9 +699,22 @@ class RayPPOTrainer:
 -        training_input = TrainingInputBatch(
 -            {
 -                "sequences": sequences_tensor,  # Full trajectories (padded and concatenated prompts and responses)
@@ -170,14 +177,14 @@ index 635835f5..6109ba3d 100644
 +            training_input_data["teacher_sequences"] = teacher_batch.input_ids
 +            training_input_data["teacher_attention_mask"] = teacher_batch.attention_mask
 +        training_input = TrainingInputBatch(training_input_data)
-@@ -644,0 +724,6 @@ class RayPPOTrainer:
+@@ -644,0 +729,6 @@ class RayPPOTrainer:
 +        if oracle_guidelines is not None:
 +            missing_oracle = sum(
 +                not isinstance(guideline, str) or not guideline.strip()
 +                for guideline in oracle_guidelines
 +            )
 +            training_input.metadata["terminal_rlsd_missing_oracle_ratio"] = missing_oracle / len(oracle_guidelines)
-@@ -660 +745,5 @@ class RayPPOTrainer:
+@@ -660 +750,5 @@ class RayPPOTrainer:
 -        generator_output: GeneratorOutput = await self.generator.generate(input_batch)
 +        from terminal_rlsd.alignment import split_oracle_sidecar
 +
@@ -192,55 +199,48 @@ index 64c25d65..f16169ae 100644
 +    teacher_sequences: Integer[torch.Tensor, "batch_size teacher_seq_len"]
 +    teacher_attention_mask: Integer[torch.Tensor, "batch_size teacher_seq_len"]
 diff --git a/skyrl-train/skyrl_train/workers/worker.py b/skyrl-train/skyrl_train/workers/worker.py
-index 84d13206..179f7c44 100644
+index 84d13206..696f6d96 100644
 --- a/skyrl-train/skyrl_train/workers/worker.py
 +++ b/skyrl-train/skyrl_train/workers/worker.py
-@@ -4,0 +5 @@ import socket
-+import time
-@@ -770,0 +772,5 @@ class PolicyWorkerBase(Worker):
+@@ -770,0 +771,4 @@ class PolicyWorkerBase(Worker):
 +        terminal_rlsd_cfg = self.cfg.trainer.get("terminal_rlsd", {})
 +        terminal_rlsd_enabled = bool(terminal_rlsd_cfg.get("enabled", False))
 +        advantages_for_pg = advantages
 +        terminal_rlsd_metrics = {}
-+        teacher_forward_time = 0.0
-@@ -782,0 +789,26 @@ class PolicyWorkerBase(Worker):
+@@ -782,0 +787,23 @@ class PolicyWorkerBase(Worker):
 +            if terminal_rlsd_enabled:
-+                if experience.teacher_sequences is None or experience.teacher_attention_mask is None:
-+                    raise ValueError("Terminal-RLSD enabled but teacher input tensors are missing")
-+                if loss_mask is None:
-+                    raise ValueError("Terminal-RLSD requires SkyRL loss_mask")
-+                teacher_start = time.perf_counter()
-+                with torch.no_grad():
-+                    teacher_log_probs = self.model(
++                from terminal_rlsd.schedule import scheduled_credit
++
++                def teacher_forward():
++                    if experience.teacher_sequences is None or experience.teacher_attention_mask is None:
++                        raise ValueError("Terminal-RLSD enabled but teacher input tensors are missing")
++                    return self.model(
 +                        experience.teacher_sequences,
 +                        num_actions,
 +                        attention_mask=experience.teacher_attention_mask,
 +                        temperature=self.cfg.generator.sampling_params.temperature,
 +                        return_output=False,
 +                    )
-+                teacher_forward_time = time.perf_counter() - teacher_start
-+                from terminal_rlsd.advantages import build_terminal_rlsd_advantages
 +
-+                advantages_for_pg, terminal_rlsd_metrics = build_terminal_rlsd_advantages(
-+                    teacher_log_probs=teacher_log_probs,
++                advantages_for_pg, terminal_rlsd_metrics = scheduled_credit(
++                    cfg=terminal_rlsd_cfg,
++                    global_step=global_step,
++                    estimator=self.cfg.trainer.algorithm.advantage_estimator,
++                    teacher_forward=teacher_forward,
 +                    student_log_probs=action_log_probs,
 +                    advantages=advantages,
 +                    loss_mask=loss_mask,
-+                    lam=float(terminal_rlsd_cfg.get("lambda", 0.5)),
-+                    clip_range=float(terminal_rlsd_cfg.get("reweight_clip_range", 0.2)),
-+                    mode=str(terminal_rlsd_cfg.get("mode", "legacy")),
 +                )
-@@ -788 +820 @@ class PolicyWorkerBase(Worker):
+@@ -788 +815 @@ class PolicyWorkerBase(Worker):
 -                advantages,
 +                advantages_for_pg,
-@@ -833,0 +866,7 @@ class PolicyWorkerBase(Worker):
+@@ -833,0 +861,6 @@ class PolicyWorkerBase(Worker):
 +        if terminal_rlsd_enabled:
 +            for key, value in terminal_rlsd_metrics.items():
 +                status[f"terminal_rlsd/{key}"] = value
 +            status["terminal_rlsd/missing_oracle_ratio"] = float(
 +                (experience.metadata or {}).get("terminal_rlsd_missing_oracle_ratio", 0.0)
 +            )
-+            status["terminal_rlsd/teacher_forward_time"] = teacher_forward_time
 diff --git a/skyrl-train/skyrl_train/workers/worker_utils.py b/skyrl-train/skyrl_train/workers/worker_utils.py
 index 84fc03d0..cc16d42c 100644
 --- a/skyrl-train/skyrl_train/workers/worker_utils.py

@@ -31,17 +31,60 @@ def win(margin):
     return float(margin > 0)
 
 
+def state_metrics(student, oracle, placebo):
+    # A better margin need not change the ranking: -2 -> -1 is still wrong.
+    s, o, p = map(win, (student, oracle, placebo))
+    return {
+        "student_ranking": s, "oracle_ranking": o, "placebo_ranking": p,
+        "oracle_vs_placebo_margin_win_rate": win(oracle - placebo),
+        # Strict switches as a share of all states; ties are not switches.
+        "oracle_fix_share": float(s == 0 and o == 1),
+        "oracle_regression_share": float(s == 1 and o == 0),
+        "placebo_fix_share": float(s == 0 and p == 1),
+        "placebo_regression_share": float(s == 1 and p == 0),
+        # Legacy fields measure movement relative to student, NOT accuracy.
+        "oracle_lift_ranking": win(oracle - student),
+        "placebo_lift_ranking": win(placebo - student),
+    }
+
+
+def task_interval(contrasts, resamples, seed):
+    if len(contrasts) < 2:
+        return None
+    rng = random.Random(seed)
+    draws = sorted(fmean(rng.choices(contrasts, k=len(contrasts))) for _ in range(resamples))
+    return [draws[round(.025 * (len(draws)-1))], draws[round(.975 * (len(draws)-1))]]
+
+
+def summarize(groups, resamples, seed):
+    fields = next(iter(groups.values()))[0].keys()
+    tasks = [{name: fmean(state[name] for state in groups[key]) for name in fields}
+             for key in sorted(groups)]
+    report = {"tasks": len(tasks), "paired_states": sum(map(len, groups.values()))}
+    report.update({name: fmean(t[name] for t in tasks) for name in fields})
+    for baseline in ("placebo", "student"):
+        name = f"oracle_minus_{baseline}_ranking"
+        differences = [t["oracle_ranking"] - t[f"{baseline}_ranking"] for t in tasks]
+        report[name] = fmean(differences)
+        report[f"{name}_95_interval"] = task_interval(differences, resamples, seed)
+    # Keep the original interval attached to the legacy lift contrast.
+    lifts = [t["oracle_lift_ranking"] - t["placebo_lift_ranking"] for t in tasks]
+    report["oracle_minus_placebo_lift_ranking"] = fmean(lifts)
+    report["task_cluster_bootstrap_95_interval"] = task_interval(lifts, resamples, seed)
+    return report
+
+
 def analyze(rows, *, resamples=2000, seed=42):
     seen = set()
     groups = defaultdict(list)
+    equal_length = defaultdict(list)
     for row in rows:
         key = (row["task_id"], row["state_id"])
         if any(not isinstance(x, str) or not x.strip() for x in key) or key in seen:
             raise ValueError("invalid or duplicate task/state identifier")
         seen.add(key)
-        if row["oracle_context_tokens"] != row["placebo_context_tokens"] or (
-            type(row["oracle_context_tokens"]) is not int or row["oracle_context_tokens"] <= 0
-        ):
+        budgets = (row["oracle_context_tokens"], row["placebo_context_tokens"])
+        if any(type(x) is not int or x <= 0 for x in budgets) or budgets[0] != budgets[1]:
             raise ValueError("real and placebo prompt budgets must match")
         for action in ("preferred", "alternative"):
             ids = row["target_ids"][action]
@@ -51,23 +94,15 @@ def analyze(rows, *, resamples=2000, seed=42):
                 raise ValueError("log-prob lengths do not match pinned action targets")
         if row["target_ids"]["preferred"] == row["target_ids"]["alternative"]:
             raise ValueError("candidate actions must differ")
-        student, oracle, placebo = [gap(row[k]) for k in ("student", "oracle", "placebo")]
-        groups[key[0]].append((win(student), win(oracle - student), win(placebo - student)))
+        metrics = state_metrics(*(gap(row[k]) for k in ("student", "oracle", "placebo")))
+        groups[key[0]].append(metrics)
+        if len(row["target_ids"]["preferred"]) == len(row["target_ids"]["alternative"]):
+            equal_length[key[0]].append(metrics)
     if not groups or resamples < 1:
         raise ValueError("expected at least one task and one bootstrap draw")
-    tasks = [tuple(map(fmean, zip(*groups[key]))) for key in sorted(groups)]
-    contrasts = [row[1] - row[2] for row in tasks]
-    interval = None
-    if len(tasks) >= 2:
-        rng = random.Random(seed)
-        draws = sorted(fmean(rng.choices(contrasts, k=len(tasks))) for _ in range(resamples))
-        interval = [draws[round(.025 * (len(draws)-1))], draws[round(.975 * (len(draws)-1))]]
-    return {
-        "tasks": len(tasks), "paired_states": len(seen),
-        **dict(zip(("student_ranking", "oracle_lift_ranking", "placebo_lift_ranking"), map(fmean, zip(*tasks)))),
-        "oracle_minus_placebo_lift_ranking": fmean(contrasts),
-        "task_cluster_bootstrap_95_interval": interval,
-    }
+    report = summarize(groups, resamples, seed)
+    report["equal_action_length"] = summarize(equal_length, resamples, seed) if equal_length else None
+    return report
 
 
 def main():

@@ -95,6 +95,8 @@ def contents_hash(path):
         return digest.hexdigest()
 
 def plan(a):
+    if a.lambda_decay_steps < 0 or (a.lambda_decay_steps and a.condition != "rlsd"):
+        raise ValueError("--lambda-decay-steps must be non-negative and is only available for --condition rlsd")
     sky=ready(a.skyrl)
     endless=pinned(a.endless,"endless_commit")
     if git(endless,"status","--porcelain").stdout.strip():raise ValueError("Endless checkout must be clean")
@@ -108,7 +110,8 @@ def plan(a):
         raise ValueError("batch size must divide evenly across policy GPUs")
     if min(a.gpus,a.tp,a.samples,a.epochs,a.batch_size,a.max_turns,a.max_generate_tokens,a.max_input_tokens,a.max_prompt_tokens)<1 or a.tp>a.gpus or a.samples<2 or not 0<=a.lam<=1 or not 0<=a.clip<1:
         raise ValueError("invalid run settings; GRPO requires at least 2 samples per prompt")
-    hindsight=a.condition in ("hindsight","hindsight-rlsd")
+    signed=a.condition=="hindsight-rlsd-signed"
+    hindsight=signed or a.condition in ("hindsight","hindsight-rlsd")
     critic=a.critic_model.resolve(strict=True) if a.critic_model else None
     if hindsight and (critic is None or not (critic/"config.json").is_file() or a.max_turns<2):
         raise ValueError("hindsight requires an explicit local critic model and at least two turns")
@@ -116,7 +119,8 @@ def plan(a):
         raise ValueError("critic path incompatible with Hydra overrides")
     if min(a.critic_max_input,a.critic_max_output)<1:
         raise ValueError("invalid critic token budget")
-    out=a.output.resolve()/a.condition
+    run_slug = f"rlsd-decay-{a.lambda_decay_steps}" if a.lambda_decay_steps else a.condition
+    out=a.output.resolve()/run_slug
     executable=endless/"train/main_endless.py"
     config=sky/"skyrl-train/skyrl_train/config"
     if not executable.is_file() or not (config/"ppo_base_config.yaml").is_file():
@@ -127,12 +131,14 @@ def plan(a):
         "trainer.algorithm.use_kl_loss=false",
         f"trainer.terminal_rlsd.enabled={'true' if a.condition not in ('baseline','hindsight') else 'false'}",
         f"trainer.terminal_rlsd.hindsight_enabled={'true' if hindsight else 'false'}",
+        f"trainer.terminal_rlsd.hindsight_sign_aware={'true' if signed else 'false'}",
         f"trainer.terminal_rlsd.critic_model={critic if critic else 'null'}",
         f"trainer.terminal_rlsd.critic_max_input={a.critic_max_input}",
         f"trainer.terminal_rlsd.critic_max_output={a.critic_max_output}",
         f"trainer.terminal_rlsd.context={a.teacher_context}",
         f"trainer.terminal_rlsd.mode={'centered' if a.condition=='rlsd-centered' else 'legacy'}",
         f"trainer.terminal_rlsd.lambda={a.lam}",
+        f"trainer.terminal_rlsd.lambda_decay_steps={a.lambda_decay_steps}",
         f"trainer.terminal_rlsd.reweight_clip_range={a.clip}",
         "trainer.terminal_rlsd.oracle_required=true",
         f"data.train_data=[{data}]", "data.val_data=[]",
@@ -159,7 +165,8 @@ def plan(a):
     argv=[sys.executable,str(executable),"--config-dir",str(config),"--config-name","ppo_base_config",*opts]
     env=dict(os.environ)
     env["PYTHONPATH"]=os.pathsep.join(map(str,[ROOT/"src",sky/"skyrl-train",sky/"skyrl-gym",endless]))
-    report=dict(condition=a.condition,argv=argv,patch_sha256=contents_hash(PATCH),dataset_sha256=contents_hash(data),dataset=data_info)
+    report=dict(condition=a.condition,run_slug=run_slug,lambda_decay_steps=a.lambda_decay_steps,
+                argv=argv,patch_sha256=contents_hash(PATCH),dataset_sha256=contents_hash(data),dataset=data_info)
     print(json.dumps(report,indent=2)); return argv,env,out,report
 
 def main():
@@ -169,7 +176,7 @@ def main():
     s=sp.add_parser("run")
     for k in ("skyrl","endless","model","dataset","task-root","output"):
         s.add_argument("--"+k,type=Path,required=True)
-    s.add_argument("--condition",choices=["baseline","rlsd","rlsd-centered","hindsight","hindsight-rlsd"],required=True)
+    s.add_argument("--condition",choices=["baseline","rlsd","rlsd-centered","hindsight","hindsight-rlsd","hindsight-rlsd-signed"],required=True)
     for key,v in dict(gpus=1,tp=1,samples=4,epochs=1,batch_size=4,max_turns=4,max_generate_tokens=1024,max_input_tokens=4096,max_prompt_tokens=1024).items():
         s.add_argument("--"+key.replace("_","-"),type=int,default=v)
     s.add_argument("--critic-model",type=Path,help="approved frozen local safetensors checkpoint, on CPU")
@@ -178,6 +185,8 @@ def main():
     s.add_argument("--teacher-context",choices=["matched","appended"],default="matched")
     s.add_argument("--seed",type=int,default=11)
     s.add_argument("--lam",type=float,default=.5);s.add_argument("--clip",type=float,default=.2)
+    s.add_argument("--lambda-decay-steps", type=int, default=0,
+                   help="pure rlsd only: one-based global batch at which lambda reaches zero (0: fixed)")
     choice=s.add_mutually_exclusive_group()
     choice.add_argument("--compose",action="store_true",help="compose Hydra config only, no training")
     choice.add_argument("--execute",action="store_true",help="run on an already authorized compatible Linux runtime")

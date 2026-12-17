@@ -16,7 +16,8 @@ critic 对应一轮一个 JSON 对象：`{"turn_index":0,"credit_score":0.7,"unc
 | `rlsd` | GRPO + token RLSD |
 | `rlsd-centered` | GRPO + 轨迹内 Centered RLSD |
 | `hindsight` | GRPO + 逐轮 Hindsight |
-| `hindsight-rlsd` | GRPO + 逐轮 Hindsight + token RLSD |
+| `hindsight-rlsd` | GRPO + 逐轮 Hindsight + token RLSD，保持历史公式 |
+| `hindsight-rlsd-signed` | 实验组：仅修正负优势上的轮级加权方向，token RLSD 不变 |
 
 先完成 [复现手册](REPRODUCE.md) 的 pin、模型与数据准备。用相同的任务、种子、模型与预算生成计划，在 Bash 中延续该手册的 `args`：
 
@@ -31,4 +32,33 @@ done
 
 Linux canary 先核对 `hindsight/valid_trajectory_fraction`、`hindsight/modified_token_count` 和 `hindsight/fallback_trajectories`；联合版还需要看到 teacher 的非平凡权重。优先比较 **联合版 − Hindsight-only**，否则不能知道改进来自第二层还是第三层。留出评测只给学生公开任务；同 seed/task 配对成功率与成本。若该组奖励全同且 `A_episode=0`，两级加权不会产生新增学习信号。
 
-**验证状态**：21 项 CPU 测试、实际应用补丁、五组配置 Hydra 合成和上游校验通过。数值测试用合成 critic 输出验证两级公式与回退。未在此公开仓库环境实跑 critic 权重或 GPU 训练，不承诺提升。
+## 新消融：负优势时，别把有帮助的动作罚得更重
+
+假设轮分越高表示越有帮助。取同一条失败轨迹，`A_episode = -1`，忽略最后的 token 重加权：
+
+| 本轮相对评分 | 原版 `A*(1+0.5*z)` | 实验版 `A+0.5*abs(A)*z` |
+|---|---:|---:|
+| 有帮助，`z=+1` | −1.5 | −0.5 |
+| 有害，`z=-1` | −0.5 | −1.5 |
+
+修正依据是 **GRPO 优势的正负**，不是直接看终局奖励。正优势时与原版相同，负优势时反转加权方向，零优势保持零。两版共用同组有效轮归一化、边界校验、回退和动作掩码。没有加入置信度加权，也不保证轨迹总权重守恒。它只减轻误罚，不能把失败轨迹里的正确步骤变成正奖励，也不保证叠加不同的 token 信号后维持轮间排序。旧的纯 RLSD 未使用 Hindsight，不能用这个问题解释其历史表现。
+
+从本版本重新在干净的 SkyRL 副本上执行 `prepare`，再沿用上面的 `args` 和 `CRITIC`，保持数据、模型、种子及预算相同：
+
+```bash
+for arm in hindsight-rlsd hindsight-rlsd-signed; do
+  python scripts/reproduce.py run "${args[@]}" --condition "$arm" --critic-model "$CRITIC"
+done
+```
+
+这两个条件的差异用于检验方向修正。两者都指定 `--lam 0` 可排除 token 重加权的数学影响，**仍会构建教师输入并计算教师前向**，不是无教师成本的实验。另设独立输出目录，避免复用同名实验路径。要判断是否优于 GRPO，还必须和 `baseline` 做同任务、同种子的留出比较。
+
+### 可选：直接检查 SkyRL 的策略损失梯度
+
+在已安装固定 SkyRL 的 Python 依赖且已打补丁时，从本仓库根目录执行。CPU 即可，无需 GPU、模型权重、真实轨迹或环境容器。
+
+```bash
+PYTHONPATH="$PWD/src:$SKYRL/skyrl-train:$SKYRL/skyrl-gym" python checks/check_signed_skyrl.py
+```
+
+该检查用合成的两条不等长轨迹、模拟的轮分和相同的教师对数概率差 `Δ=1`，调用真实的 SkyRL 奖励转换、批次构造、GRPO 优势和策略损失。失败行的两个动作对数概率梯度（有帮助、有害）从 `(0.19091849, 0.06363957)` 变为 `(0.06363957, 0.19091849)`。梯度下降时，正梯度越大，直接压低该对数概率的信号越强。观察和填充位置梯度为零。这只验证信号方向，未跑真实 critic 或 GPU 训练，不能推断成功率提升。

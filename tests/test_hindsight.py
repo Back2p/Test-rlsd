@@ -72,3 +72,43 @@ def test_rejects_duplicate_nonfinite_string_and_bad_loss_mask():
         action_spans([0, 2, 1])
     with pytest.raises(ValueError, match="row-aligned"):
         hindsight_multipliers(rollouts(), ["too_few"], Tokenizer(), lambda row: raw(0, 1))
+
+
+def test_signed_hindsight_reflects_negative_only_before_token_reweighting():
+    a = torch.tensor([[2., 2., 9.], [-2., -2., 8.], [0., 0., 7.]])
+    mask = torch.tensor([[1, 1, 0]] * 3)
+    weights = torch.tensor([[.5, 1.5, float("nan")]] * 3, requires_grad=True)
+    turns = apply_turn_credit(a, mask, weights, sign_aware=True)
+    assert not turns.requires_grad
+    torch.testing.assert_close(turns, torch.tensor([[1., 3., 9.], [-3., -1., 8.], [0., 0., 7.]]))
+    # Identical teacher evidence, so it cannot explain the new turn ordering.
+    t = torch.tensor([[1., 1., 0.]] * 3)
+    out, _ = build_terminal_rlsd_advantages(t, torch.zeros_like(t), turns, mask, .5, .2)
+    torch.testing.assert_close(out, torch.tensor([[1.1, 3.3, 9.], [-2.7, -.9, 8.], [0., 0., 7.]]))
+
+
+def test_signed_hindsight_respects_valid_group_stats_action_lengths_and_fallback():
+    d = rollouts()
+    d["stop_reasons"][2] = "length"
+    # Four valid turn scores, not five token scores: +/-1 are balanced.
+    replies = iter([raw(1, -1), raw(-1, 1)])
+    w, stats = hindsight_multipliers(d, ["a"] * 3, Tokenizer(), lambda _: next(replies))
+    mask = torch.tensor([m + [0] * (5 - len(m)) for m in d["loss_masks"]])
+    a = torch.tensor([[1.] * 5, [-1.] * 5, [-2.] * 5])
+    out = apply_turn_credit(a, mask, w, sign_aware=True)
+    assert stats["fallback_trajectories"] == 1
+    torch.testing.assert_close(out, torch.tensor([
+        [1.5, 1.5, 1., .5, 1.], [-1.5, -1., -.5, -1., -1.], [-2.] * 5,
+    ]))
+    # A constant group has no relative signal.
+    flat, _ = hindsight_multipliers(d, ["a"] * 3, Tokenizer(), lambda _: raw(1, 1))
+    assert torch.equal(apply_turn_credit(a, mask, flat, sign_aware=True), a)
+
+
+def test_signed_hindsight_checks_masks_and_active_weights():
+    one = torch.ones(1, 1)
+    with pytest.raises(ValueError, match="binary"):
+        apply_turn_credit(one, one * 2, one, sign_aware=True)
+    for value in [float("nan"), float("inf"), 1.6, .4]:
+        with pytest.raises(ValueError, match="bounded"):
+            apply_turn_credit(one, one, one * value, sign_aware=True)

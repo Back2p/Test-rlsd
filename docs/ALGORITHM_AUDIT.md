@@ -18,10 +18,37 @@
 
 1. 在独立的良性开发任务上冻结成对状态：同一前缀、同一快照下，两个都合法但可互换的动作。控制后续策略与固定步数预算，用独立 verifier 复核哪一个成功、哪一个失败。两个动作结果相同或重放不稳定就不记为有标签的动作对，同时报告排除比例。候选、排除规则和采样覆盖先冻结，不从 RLSD 权重反选。无需发送项目现场的提示或日志。
 2. 固定同一模型、温度和目标 action token IDs，分别记录 student、matched oracle、matched placebo 的 log-prob。两个教师条件用相同模板、相同**渲染后** prompt token 长度，安慰提示不透露答案。只评分 action token，排除观察、填充和角色包装。建议随机互换候选输入顺序，并检查同长度动作子集，避免长度归一化掩盖问题。
-3. 把数据交给 `python scripts/audit_credit.py paired_scores.jsonl`。脚本不执行动作也不加载模型。报告每个状态里 `mean(logp_preferred) - mean(logp_alternative)` 的排名准确度，以及 teacher 相对 student 的 margin 增量是否比 placebo 更常把偏好指向正确动作。平手 0.5；先在任务内平均、再任务间平均；区间以任务重采样，不把 token 当独立数据。它验证**候选教师分数**而非 PPO 或最终成功率；脚本无法替代上一步的真实重放和标注。
-4. 冻结门槛后再看结果：小样本只做否决筛查；如果真实提示不能提现出比安慰提示更稳定的正确排序，就停止 RLSD 长训，而不是扫 lambda。只有通过筛查才跑配对 `GRPO / 原版重加权（matched） / Centered（matched）`；用独立留出集报告成功率。另加旧 template 只用于定位接线影响。
+3. 执行 `python scripts/audit_credit.py paired_scores.jsonl`。脚本只读分数，不执行动作或加载模型。先在每个任务内平均，再让每个任务等权；同一任务的状态一起重采样，少于两个任务不报区间。脚本不能替代真实重放和标注。
+4. 先冻结判据，再看分数。若教师排对率没有同时高于学生和等长安慰提示，或只在不同长度动作上占优，暂缓长训，排查长度与提示泄漏。样本少或同长子集为空时证据不足。通过筛查只意味着值得做训练对照。
 
-JSONL 行示例（合成，非实测）：`{"task_id":"csv-01","state_id":"step-1","oracle_context_tokens":90,"placebo_context_tokens":90,"target_ids":{"preferred":[23,24],"alternative":[45]},"student":{"preferred":[-2.3,-2.1],"alternative":[-2.1]},"oracle":{"preferred":[-1.8,-1.6],"alternative":[-2.2]},"placebo":{"preferred":[-2.3,-2.1],"alternative":[-2.1]}}`
+### 避免把“少错一点”算成“做对了”
+
+记 `m = mean(logp_preferred) - mean(logp_alternative)`；正数表示排对，绝对值 ≤ 1e-8 作平局，计 0.5 分。
+
+- 主看 `student_ranking`、`oracle_ranking`、`placebo_ranking`。看配对差 `oracle_minus_placebo_ranking` 与 `oracle_minus_student_ranking`，对应区间后缀为 `_95_interval`。
+- `oracle_fix_share`、`oracle_regression_share` 分别统计学生错→教师对、学生对→教师错占全部状态的比例。平局不算翻转。安慰提示同理。`equal_action_length` 单报两个候选动作 token 数完全相同的子集；无此类样本为 null。
+- `oracle_vs_placebo_margin_win_rate` 看真实提示的 m 是否高于安慰提示。旧字段 `*_lift_ranking` 看各自相对学生的 m 是否变大；旧 `task_cluster_bootstrap_95_interval` 仍对应两种提升率之差。**这些都不是排对率。** 例如学生、真实提示、安慰提示的 m 分别为 −2、−1、−3，真实提示的提升率为 1，但三者全错。用纯 CPU 合成反例复查：
+
+```bash
+PYTHONPATH=scripts python -m unittest discover -s tests -p test_credit_metrics.py -v
+```
+
+### 训练对照与预算
+
+以下是**下一次验证方案**，不是已跑结果。先固定良性任务划分、Qwen3-8B 初始权重、训练样本顺序、5 个配对训练种子、生成上限和二值终局验证器。教师用 matched 模板；部署评测不提供提示或评审结果。不同种子、不同配置使用独立输出目录。
+
+| 问题 | 比较及唯一改动 |
+|---|---|
+| 固定强度有效吗？衰减是否更好？ | 纯 GRPO、固定 λ=0.5 的 RLSD、由 0.5 起衰减的 RLSD。相对纯 GRPO 与相对固定 λ 分开报告。 |
+| 失败轨迹的惩罚方向有影响吗？ | 原联合版与符号修正版，固定同一 critic、同一轮分数计算、同一 λ=0.5 的 token 层。 |
+| 联合版的收益是否来自 token 层？ | 仅符号修正的轮级方法与符号修正 + 同一固定 RLSD。若用 λ=0 实现前者，先核对它与关闭 token 层数值相同；仍执行的教师前向也要计费。 |
+
+1. 先做极小批次接线检查。记录匿名任务、训练种子、更新步、轮次边界、动作掩码及有效 token 数，按成功/失败拆开。分开记录组内奖励全同占比、非零优势覆盖率、评审回退率、RLSD 截断率与 PPO 裁剪率，不能用总体裁剪均值推断每轮信用正确。若混合奖励组也未发生预期更新，先检查接线。
+2. 可先按训练 20 步、每个模型 8 个留出任务 × 8 个评测种子进行对照。每个训练种子每臂测 10 个检查点有 640 条轨迹，**不是 640 个独立任务**。主结果只取预先指定的末步，其他点只画曲线，不挑峰值。分开报相同步数与同算力（含教师、评审及耗时）结果。训练入口不自动生成这组留出评测，需项目方另行执行。
+3. 格式错与策略超时记失败；环境故障按预注册上限配对重试，单列仍缺失的配对。逐种子报成功率、改对和改坏，保留训练种子、任务族的重复结构。仅按五个训练种子做双侧精确翻号检验，最小 p 值为 2/32 = 0.0625；重复评测不能弥补训练种子太少。
+4. 先锁定一个候选对纯 GRPO 的主比较，其他比较作消融。小样本只筛查，若要确认，请另用未见任务族、更多独立训练种子。例如预注册同算力下成功率差 ≥ +2 个百分点且配对 95% 区间下界 > 0，证据不足则保留 GRPO。该门槛是建议，不是已有结果。
+
+动作排序脚本 JSONL 行示例（合成，非实测）：`{"task_id":"csv-01","state_id":"step-1","oracle_context_tokens":90,"placebo_context_tokens":90,"target_ids":{"preferred":[23,24],"alternative":[45]},"student":{"preferred":[-2.3,-2.1],"alternative":[-2.1]},"oracle":{"preferred":[-1.8,-1.6],"alternative":[-2.2]},"placebo":{"preferred":[-2.3,-2.1],"alternative":[-2.1]}}`
 
 ## 实际验证
 
